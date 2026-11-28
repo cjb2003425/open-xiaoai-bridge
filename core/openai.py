@@ -5,6 +5,7 @@ including Hermes Agent API server mode.
 """
 
 import asyncio
+import json
 import uuid
 from typing import Any
 
@@ -350,6 +351,54 @@ class OpenAIManager:
         if response_text:
             cls._append_history(history, text, response_text)
         return response_text
+
+    @classmethod
+    async def request_voice_response(cls, text: str) -> dict:
+        """Return chat text or one tool proposal; never execute a tool here."""
+        tools = [
+            {"type": "function", "function": {"name": "set_reminder", "description": "仅当用户明确要求设置相对时长的单个倒计时或提醒时调用；不得猜测时间或事项，不支持每天、绝对时间或条件。", "parameters": {"type": "object", "properties": {"seconds": {"type": "integer", "description": "用户明确指定的相对秒数"}, "subject": {"type": "string", "description": "用户明确指定的提醒事项，可省略"}}, "required": ["seconds"], "additionalProperties": False}}},
+            {"type": "function", "function": {"name": "query_reminder", "description": "查询当前倒计时或提醒的剩余时间", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
+            {"type": "function", "function": {"name": "cancel_reminder", "description": "仅当用户明确要求取消当前倒计时或提醒时调用", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
+        ]
+        history = cls._sessions.setdefault(cls._session_key, [])
+        request = {"model": cls._model, "messages": cls._build_messages(history, text), "stream": False, "tools": tools, "tool_choice": "auto"}
+        if cls._temperature is not None:
+            request["temperature"] = cls._temperature
+        if cls._max_tokens is not None:
+            request["max_tokens"] = cls._max_tokens
+        if cls._extra_body:
+            request["extra_body"] = cls._extra_body
+        try:
+            client = await cls._ensure_client()
+            response = await asyncio.wait_for(client.chat.completions.create(**request), timeout=cls._timeout)
+            body = response.model_dump() if hasattr(response, "model_dump") else response
+            message = body["choices"][0]["message"]
+            calls = message.get("tool_calls") or []
+            if calls:
+                if len(calls) != 1 or calls[0].get("type") != "function":
+                    return {"kind": "error"}
+                function = calls[0].get("function") or {}
+                name = function.get("name")
+                if name not in {"set_reminder", "query_reminder", "cancel_reminder"}:
+                    return {"kind": "error"}
+                def unique_pairs(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("duplicate argument")
+                        result[key] = value
+                    return result
+                args = json.loads(function.get("arguments", ""), object_pairs_hook=unique_pairs)
+                if not isinstance(args, dict) or (name == "set_reminder" and ("seconds" not in args or set(args) - {"seconds", "subject"})) or (name != "set_reminder" and args):
+                    return {"kind": "error"}
+                return {"kind": "tool", "name": name, "arguments": args}
+            response_text = cls._extract_response_text(body)
+            if response_text:
+                cls._append_history(history, text, response_text)
+                return {"kind": "chat", "text": response_text}
+        except (Exception, asyncio.TimeoutError) as exc:
+            logger.warning(f"[OpenAI] Voice request failed: {type(exc).__name__}")
+        return {"kind": "error"}
 
     @classmethod
     def _build_messages(cls, history: list[dict[str, str]], text: str) -> list[dict[str, str]]:

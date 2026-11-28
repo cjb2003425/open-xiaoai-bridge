@@ -14,6 +14,7 @@ import asyncio
 import os
 import threading
 import time
+from pathlib import Path
 
 from core.xiaozhi import XiaoZhi
 from core.xiaoai import XiaoAI
@@ -121,6 +122,12 @@ class MainApp:
         self.api_server = None
         self._enable_api_server = False
 
+        from core.services.countdown import CountdownService
+        self.countdown = CountdownService(
+            Path(__file__).resolve().parent.parent / "data" / "countdown.json",
+            announce=self._announce_countdown,
+        )
+
         set_app(self)
 
     @property
@@ -184,6 +191,8 @@ class MainApp:
         self.loop_thread = threading.Thread(target=self._run_event_loop)
         self.loop_thread.daemon = True
         self.loop_thread.start()
+
+        asyncio.run_coroutine_threadsafe(self.countdown.start(), self.loop)
 
         self._start_config_watcher()
 
@@ -331,6 +340,39 @@ class MainApp:
         await self.xiaozhi.connect()
         self.xiaozhi.init_audio()
 
+    async def _announce_countdown(self, subject=None):
+        """Interrupt the active session and deliver an elapsed countdown."""
+        from core.ref import get_speaker
+        from core.wakeup_session import EventManager
+
+        speaker = get_speaker()
+        if not speaker:
+            return False
+        try:
+            probe = await asyncio.wait_for(speaker.run_shell("true", timeout=3000), timeout=4)
+            if not probe or probe.exit_code != 0:
+                return False
+        except Exception:
+            return False
+        async with EventManager._transition_lock:
+            try:
+                await EventManager.reset_all_sessions()
+            except Exception as exc:
+                logger.warning(f"[Countdown] Could not prepare playback: {type(exc).__name__}")
+                return False
+            try:
+                text = f"时间到了，提醒你{subject}。" if subject else "倒计时结束，时间到了。"
+                accepted = await asyncio.wait_for(speaker.play(text=text, blocking=True), timeout=15)
+                if not accepted:
+                    logger.warning("[Countdown] Reminder request result was not confirmed; not replaying")
+                return True
+            except asyncio.CancelledError:
+                await asyncio.shield(speaker.stop_device_audio())
+                raise
+            except Exception as exc:
+                logger.warning(f"[Countdown] Reminder request result uncertain; not replaying: {type(exc).__name__}")
+                return True
+
     def _main_loop(self):
         """Main application loop."""
         self.running = True
@@ -391,6 +433,12 @@ class MainApp:
         """Shutdown the application."""
         self.shutdown_requested = True
         self.running = False
+
+        if self.loop and self.loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self.countdown.close(), self.loop).result(timeout=2)
+            except Exception as exc:
+                logger.warning(f"[Countdown] Shutdown cleanup failed: {type(exc).__name__}")
 
         if self.xiaozhi:
             self.xiaozhi.shutdown()

@@ -16,6 +16,7 @@ class WakeupSessionManager:
 
     def __init__(self):
         self.config = ConfigManager.instance()
+        self._transition_lock = asyncio.Lock()
         self._openclaw_controller = None
         self._openclaw_task: asyncio.Task | None = None
         self._openai_controller = None
@@ -170,7 +171,8 @@ class WakeupSessionManager:
             kws.resume()
         logger.info(f"[Wakeup] before_wakeup returned: {should_wakeup}")
         if should_wakeup is not None:
-            await self.reset_all_sessions()
+            async with self._transition_lock:
+                await self.reset_all_sessions()
 
         if should_wakeup == "openclaw":
             await self._start_openclaw_conversation()

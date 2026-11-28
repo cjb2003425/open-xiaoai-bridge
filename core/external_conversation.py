@@ -191,10 +191,11 @@ class ExternalConversationController:
                 result = await self._run_one_turn_with_xiaoai_asr()
             else:
                 result = await self._run_one_turn_with_local_asr()
-            if result in ("exit", "timeout"):
+            if result in ("exit", "timeout", "local_done"):
                 if self.uses_xiaoai_asr():
                     await self._stop_xiaoai_native_listening()
-                await self._call_after_wakeup()
+                if result != "local_done":
+                    await self._call_after_wakeup()
                 break
             elif result == "error":
                 break
@@ -204,6 +205,7 @@ class ExternalConversationController:
 
         Returns:
             "continue" - turn completed, loop to next
+            "local_done" - local command completed, end conversation
             "exit"     - user said an exit keyword
             "timeout"  - no speech detected within timeout
             "error"    - unrecoverable error
@@ -231,6 +233,11 @@ class ExternalConversationController:
             logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
             return "continue"
 
+        logger.user_speech(text, module=self.LOG_MODULE)
+
+        if await self._handle_local_countdown(text, vad):
+            return "local_done"
+
         # 3. Check exit keywords
         for kw in self.exit_keywords:
             if kw in text:
@@ -244,9 +251,25 @@ class ExternalConversationController:
         # 先发出请求（不阻塞等回复），立即播"咻"给用户即时反馈，再等回复
         # 注意：直接用 _send_and_track 而非 send(wait_response=False)，
         # 后者会立即清掉 Future，导致后续 _wait_response 拿不到回复
-        run_id = await self.backend._send_and_track(full_text)
-        await self._play_send_sound()
-        response = await self.backend._wait_response(run_id) if run_id else None
+        if hasattr(type(self), "_handle_voice_tool") and "api.deepseek.com" in self.backend._base_url:
+            request = asyncio.create_task(self.backend.request_voice_response(full_text))
+            try:
+                await self._play_send_sound()
+                result = await request
+            finally:
+                if not request.done():
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+            if result.get("kind") == "tool":
+                logger.info(f"[Reminder] Tool selected: {result.get('name')}", module=self.LOG_MODULE)
+                await self._handle_voice_tool(result, text)
+                return "local_done"
+            logger.info(f"[Reminder] Voice route: {result.get('kind')}", module=self.LOG_MODULE)
+            response = result.get("text") if result.get("kind") == "chat" else None
+        else:
+            run_id = await self.backend._send_and_track(full_text)
+            await self._play_send_sound()
+            response = await self.backend._wait_response(run_id) if run_id else None
         if response is None:
             logger.warning(f"No response from {self.BACKEND_NAME}", module=self.LOG_MODULE)
             speaker = get_speaker()
@@ -277,6 +300,11 @@ class ExternalConversationController:
             logger.debug("XiaoAI native ASR turn timed out", module=self.LOG_MODULE)
             return "timeout"
 
+        logger.user_speech(text, module=self.LOG_MODULE)
+
+        if await self._handle_local_countdown(text, None):
+            return "local_done"
+
         for kw in self.exit_keywords:
             if kw in text:
                 logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
@@ -285,7 +313,16 @@ class ExternalConversationController:
         full_text = text
         if self.backend._rule_prompt:
             full_text = text + "\n" + self.backend._rule_prompt
-        response = await self.backend.send(full_text, wait_response=True)
+        if hasattr(type(self), "_handle_voice_tool") and "api.deepseek.com" in self.backend._base_url:
+            result = await self.backend.request_voice_response(full_text)
+            if result.get("kind") == "tool":
+                logger.info(f"[Reminder] Tool selected: {result.get('name')}", module=self.LOG_MODULE)
+                await self._handle_voice_tool(result, text)
+                return "local_done"
+            logger.info(f"[Reminder] Voice route: {result.get('kind')}", module=self.LOG_MODULE)
+            response = result.get("text") if result.get("kind") == "chat" else None
+        else:
+            response = await self.backend.send(full_text, wait_response=True)
         if response is None:
             logger.warning(f"No response from {self.BACKEND_NAME}", module=self.LOG_MODULE)
             speaker = get_speaker()
@@ -299,6 +336,27 @@ class ExternalConversationController:
         await self._start_recording()
         logger.debug("Ready for next XiaoAI native ASR round", module=self.LOG_MODULE)
         return "continue"
+
+    async def _handle_local_countdown(self, text, vad):
+        from core.ref import get_app
+
+        app = get_app()
+        countdown = getattr(app, "countdown", None)
+        if countdown is None:
+            return False
+        try:
+            response = await countdown.handle(text)
+        except OSError as exc:
+            logger.error(f"[Countdown] Cannot save timer: {type(exc).__name__}")
+            response = "倒计时操作失败，请稍后重试。"
+        if response is None:
+            return False
+        await self._stop_recording()
+        try:
+            await self._play_tts(response)
+        finally:
+            await self._start_recording()
+        return True
 
     # ---- VAD integration ----
 
