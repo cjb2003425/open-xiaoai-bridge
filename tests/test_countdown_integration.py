@@ -19,7 +19,7 @@ def test_countdown_is_handled_before_exit_and_backend():
         controller._play_notify = mock.AsyncMock()
         controller._start_recording = mock.AsyncMock()
         controller._wait_for_silence = mock.AsyncMock()
-        timer = SimpleNamespace(handle=mock.AsyncMock(return_value="已取消倒计时。"))
+        timer = SimpleNamespace(execute=mock.AsyncMock(return_value="已取消倒计时。"))
         app = SimpleNamespace(countdown=timer)
         with (
             mock.patch("core.external_conversation.get_vad", return_value=object()),
@@ -28,7 +28,7 @@ def test_countdown_is_handled_before_exit_and_backend():
         ):
             result = await controller._run_one_turn_with_local_asr()
         assert result == "local_done"
-        timer.handle.assert_awaited_once_with("停止倒计时")
+        timer.execute.assert_awaited_once_with("cancel", None, None)
         controller._play_tts.assert_awaited_once_with("已取消倒计时。")
         controller.backend._send_and_track.assert_not_called()
         controller._play_notify.assert_not_awaited()
@@ -56,14 +56,14 @@ def test_countdown_result_ends_conversation(command, native):
         controller._wait_for_silence = mock.AsyncMock()
         controller._stop_xiaoai_native_listening = mock.AsyncMock()
         controller._call_after_wakeup = mock.AsyncMock()
-        timer = SimpleNamespace(handle=mock.AsyncMock(side_effect=["已处理倒计时。", AssertionError("unexpected next turn")]))
+        timer = SimpleNamespace(execute=mock.AsyncMock(side_effect=["已处理倒计时。", AssertionError("unexpected next turn")]))
         with (
             mock.patch("core.external_conversation.get_vad", return_value=object()),
             mock.patch("core.ref.get_app", return_value=SimpleNamespace(countdown=timer)),
             mock.patch("core.services.audio.asr.ASRService.asr", return_value=command),
         ):
             await asyncio.wait_for(controller._conversation_loop(), timeout=0.2)
-        timer.handle.assert_awaited_once_with(command)
+        timer.execute.assert_awaited_once()
         controller._play_tts.assert_awaited_once_with("已处理倒计时。")
         controller._play_notify.assert_not_awaited()
         controller._start_recording.assert_awaited_once()
@@ -119,7 +119,7 @@ def test_storage_failure_is_spoken_without_sending_to_backend():
         controller._play_tts = mock.AsyncMock()
         controller._play_notify = mock.AsyncMock()
         controller._start_recording = mock.AsyncMock()
-        app = SimpleNamespace(countdown=SimpleNamespace(handle=mock.AsyncMock(side_effect=OSError("disk"))))
+        app = SimpleNamespace(countdown=SimpleNamespace(execute=mock.AsyncMock(side_effect=OSError("disk"))))
         with mock.patch("core.ref.get_app", return_value=app):
             assert await controller._handle_local_countdown("倒计时五分钟", None)
         assert "失败" in controller._play_tts.await_args.args[0]

@@ -16,12 +16,15 @@ Key design decisions:
 """
 
 import asyncio
+import re
+import time
 import os
 
 import open_xiaoai_server
 
 from core.ref import get_speaker, get_vad
 from core.utils.config import ConfigManager
+from core.utils.env import server_kws_only
 
 _NOTIFY_SOUND_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -79,7 +82,10 @@ class ExternalConversationController:
         self.backend = self.MANAGER
         self.active = False
         self.initial_notify = initial_notify
-        self._native_wake_preroll = not initial_notify
+        self._wake_preroll = not initial_notify
+        self.wake_keyword: str | None = None
+        self.wake_detected_at: float | None = None
+        self._keep_recording = server_kws_only()
 
         # Per-session asyncio.Future used to receive VAD events
         self._vad_future: asyncio.Future | None = None
@@ -233,16 +239,26 @@ class ExternalConversationController:
             logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
             return "continue"
 
+        if self.wake_keyword:
+            keyword = r"\s*".join(
+                re.escape(char) for char in self.wake_keyword if not char.isspace()
+            )
+            text = re.sub(
+                rf"^\s*{keyword}[\s，,。！？!?、：:]*",
+                "",
+                text,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            self.wake_keyword = None
+            if not text:
+                return "continue"
+
         logger.user_speech(text, module=self.LOG_MODULE)
 
-        if await self._handle_local_countdown(text, vad):
-            return "local_done"
-
-        # 3. Check exit keywords
-        for kw in self.exit_keywords:
-            if kw in text:
-                logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
-                return "exit"
+        local_result = await self._route_local_intent(text)
+        if local_result is not None:
+            return local_result
 
         # 4. Send to backend and wait for response
         full_text = text
@@ -302,13 +318,9 @@ class ExternalConversationController:
 
         logger.user_speech(text, module=self.LOG_MODULE)
 
-        if await self._handle_local_countdown(text, None):
-            return "local_done"
-
-        for kw in self.exit_keywords:
-            if kw in text:
-                logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
-                return "exit"
+        local_result = await self._route_local_intent(text)
+        if local_result is not None:
+            return local_result
 
         full_text = text
         if self.backend._rule_prompt:
@@ -337,26 +349,46 @@ class ExternalConversationController:
         logger.debug("Ready for next XiaoAI native ASR round", module=self.LOG_MODULE)
         return "continue"
 
-    async def _handle_local_countdown(self, text, vad):
+    async def _route_local_intent(self, text):
         from core.ref import get_app
+        from core.services.intent_router import IntentRouter
 
+        result = IntentRouter.match(text, self.exit_keywords)
+        if result.status == "unmatched" and self.active:
+            result = IntentRouter.match_with_classifier(text)
+            if result.status == "unmatched":
+                result = await IntentRouter.match_with_jev(text)
+                if not self.active:
+                    return "local_done"
+        if result.status == "unmatched":
+            return None
+        if result.status == "exit":
+            return "exit"
         app = get_app()
         countdown = getattr(app, "countdown", None)
-        if countdown is None:
-            return False
+        alarms = getattr(app, "alarms", None)
         try:
-            response = await countdown.handle(text)
+            if result.status == "clarify":
+                response = (
+                    "请说一个具体的闹铃时间，例如明天早上十点。"
+                    if result.intent == "alarm.set"
+                    else "抱歉，无法确定提醒内容，请重新说一遍。"
+                )
+            else:
+                response = await IntentRouter.execute(result, countdown, alarms)
         except OSError as exc:
-            logger.error(f"[Countdown] Cannot save timer: {type(exc).__name__}")
-            response = "倒计时操作失败，请稍后重试。"
-        if response is None:
-            return False
+            logger.error(f"[Reminder] Cannot save schedule: {type(exc).__name__}")
+            response = "提醒操作失败，请稍后重试。"
         await self._stop_recording()
         try:
             await self._play_tts(response)
         finally:
             await self._start_recording()
-        return True
+        return "local_done"
+
+    async def _handle_local_countdown(self, text, vad):
+        """Compatibility wrapper for callers using the previous interface."""
+        return await self._route_local_intent(text) == "local_done"
 
     # ---- VAD integration ----
 
@@ -421,9 +453,14 @@ class ExternalConversationController:
         vad._handle_silence_frame = _recording_silence_frame
 
         try:
-            if self._native_wake_preroll:
-                self._native_wake_preroll = False
-                vad.resume("speech", preroll_ms=600)
+            if self._wake_preroll:
+                self._wake_preroll = False
+                preroll_ms = 600
+                if self.wake_detected_at is not None:
+                    # Recover audio around the hit and during the playback stop.
+                    handoff_ms = int((time.monotonic() - self.wake_detected_at) * 1000)
+                    preroll_ms = min(1000, 300 + handoff_ms)
+                vad.resume("speech", preroll_ms=preroll_ms)
             else:
                 vad.resume("speech")
             result = await asyncio.wait_for(self._vad_future, timeout=self.timeout)
@@ -431,10 +468,10 @@ class ExternalConversationController:
 
         except asyncio.TimeoutError:
             logger.debug("VAD timeout, no speech detected", module=self.LOG_MODULE)
-            vad.pause()
             return None
 
         finally:
+            vad.pause()
             EventManager.on_speech = original_on_speech
             EventManager.on_silence = original_on_silence
             vad._handle_speech_frame = _orig_handle_speech
@@ -580,8 +617,9 @@ class ExternalConversationController:
             vad.resume("silence")
             await asyncio.wait_for(future, timeout=1)
         except asyncio.TimeoutError:
-            vad.pause()
+            pass
         finally:
+            vad.pause()
             EventManager.on_speech = original_on_speech
             EventManager.on_silence = original_on_silence
 
@@ -589,6 +627,8 @@ class ExternalConversationController:
 
     async def _stop_recording(self):
         """Kill the remote arecord process so the mic doesn't pick up TTS."""
+        if self._keep_recording:
+            return
         try:
             await open_xiaoai_server.stop_recording()
             logger.debug("Recording stopped", module=self.LOG_MODULE)
@@ -597,6 +637,8 @@ class ExternalConversationController:
 
     async def _start_recording(self):
         """Restart the remote arecord process to resume mic input."""
+        if self._keep_recording:
+            return
         try:
             await open_xiaoai_server.start_recording()
             logger.debug("Recording started", module=self.LOG_MODULE)
@@ -608,6 +650,8 @@ class ExternalConversationController:
     async def _play_tts(self, text: str):
         """Play text via Doubao TTS (blocks until playback finishes)."""
         self._playback_token = open_xiaoai_server.begin_playback_session()
+        started = time.monotonic()
+        logger.info("[Timing] TTS playback requested", module=self.LOG_MODULE)
         try:
             await self.backend._play_response_with_tts(
                 text,
@@ -623,6 +667,7 @@ class ExternalConversationController:
             if speaker:
                 await speaker.play(text=text)
         finally:
+            logger.info(f"[Timing] TTS playback finished in {time.monotonic() - started:.2f}s", module=self.LOG_MODULE)
             self._playback_token = None
 
     async def _play_notify(self):
@@ -668,7 +713,7 @@ class ExternalConversationController:
                     await after_wakeup(
                         speaker,
                         source=self.WAKEUP_SOURCE,
-                        session_key=self.backend._session_key,
+                        session_key=getattr(self.backend, "_session_key", None),
                     )
                 except Exception as exc:
                     import traceback

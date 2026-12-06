@@ -80,6 +80,7 @@ class ChatGPTManagerMixin:
         manager._auth = FakeAuth()
         manager._client = None
         manager._client_lock = asyncio.Lock()
+        manager._request_loop = None
         manager._model = "gpt-visible"
         manager._system_prompt = "Be concise"
         manager._timeout = 42
@@ -100,6 +101,60 @@ class ChatGPTManagerMixin:
 class ChatGPTClientTest(ChatGPTManagerMixin, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.manager = self.load_manager()
+
+    async def test_native_wake_uses_startup_loop_for_chatgpt_requests(self):
+        owner = asyncio.get_running_loop()
+        origin = []
+        requested = []
+        manager = self.manager
+
+        async def respond(text):
+            requested.append((asyncio.get_running_loop(), text))
+            return "你好"
+
+        async def speaker_turn():
+            origin.append(asyncio.get_running_loop())
+            return await manager.send("请说你好", wait_response=True)
+
+        with (
+            patch("core.chatgpt.AsyncOpenAI", return_value=FakeClient()),
+            patch.object(manager, "_request_response", side_effect=respond),
+        ):
+            assert await manager.connect()
+            assert await asyncio.to_thread(lambda: asyncio.run(speaker_turn())) == "你好"
+        assert origin[0] is not owner
+        assert requested == [(owner, "请说你好")]
+
+    async def test_conversation_tts_uses_chatgpt_speaker_without_fallback(self):
+        from core.external_conversation import ExternalConversationController
+
+        class Controller(ExternalConversationController):
+            MANAGER = self.manager
+
+        controller = Controller(initial_notify=False)
+        fallback = SimpleNamespace(play=AsyncMock())
+        with (
+            patch("core.external_conversation.open_xiaoai_server.begin_playback_session", return_value=123, create=True),
+            patch("core.external_conversation.get_speaker", return_value=fallback),
+            patch.object(self.manager, "_play_response_with_tts", new_callable=AsyncMock) as play,
+        ):
+            await controller._play_tts("你好")
+        play.assert_awaited_once_with("你好", tts_speaker="xiaoai", playback_token=123)
+        fallback.play.assert_not_awaited()
+
+    async def test_after_wakeup_hook_handles_backend_without_session_key(self):
+        from core.external_conversation import ExternalConversationController
+
+        class Controller(ExternalConversationController):
+            MANAGER = self.manager
+            WAKEUP_SOURCE = "chatgpt"
+
+        controller = Controller(initial_notify=False)
+        hook = AsyncMock()
+        speaker = object()
+        with (patch.object(controller.config, "get_app_config", return_value=hook), patch("core.external_conversation.get_speaker", return_value=speaker)):
+            await controller._call_after_wakeup()
+        hook.assert_awaited_once_with(speaker, source="chatgpt", session_key=None)
 
     async def test_client_uses_async_oauth_credential_official_base_and_zero_retries(self):
         client = FakeClient()

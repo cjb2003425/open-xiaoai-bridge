@@ -64,7 +64,6 @@ class _VAD:
         self._initialize_audio_stream()
 
         # 启动检测线程
-        self.paused = False
         self.thread = threading.Thread(target=self._detection_loop, daemon=True)
         self.thread.start()
 
@@ -154,7 +153,7 @@ class _VAD:
                 rate=self.sample_rate,
                 input=True,
                 frames_per_buffer=self.frame_size,
-                start=True,
+                start=False,
             )
             return True
         except Exception:

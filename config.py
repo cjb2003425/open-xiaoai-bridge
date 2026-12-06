@@ -7,6 +7,10 @@ import uuid
 
 import requests
 
+from core.utils.env import env_enabled, server_kws_only
+
+_SERVER_CHATGPT_WAKE = server_kws_only() and env_enabled("CHATGPT_ENABLE", default=False)
+
 
 # 每次唤醒生成独立 Session，对话互不干扰
 # 适合以下场景：
@@ -48,6 +52,9 @@ async def before_wakeup(speaker, text, source, app):
         return "chatgpt"
 
     if source == "kws":
+        if _SERVER_CHATGPT_WAKE and text.strip() == "小智同学":
+            return "chatgpt"
+
         # --- 示例一：按唤醒词路由到不同 Agent ---
         # AGENT_SESSIONS = {
         #     "龙虾": "agent:assistant:open-xiaoai-bridge",  # 说"你好龙虾" → 路由到 assistant Agent
@@ -164,7 +171,7 @@ async def after_wakeup(speaker, source=None, session_key=None):
 APP_CONFIG = {
     "wakeup": {
         # 自定义唤醒词列表（英文字母要全小写）
-        "keywords": [],
+        "keywords": ["小智同学"] if _SERVER_CHATGPT_WAKE else [],
         # 静音多久后自动退出唤醒（秒）
         "timeout": 20,
         # 语音识别结果回调

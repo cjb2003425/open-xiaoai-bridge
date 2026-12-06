@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from typing import Any
 
@@ -27,6 +28,7 @@ class ChatGPTManager:
     _auth: ChatGPTAuthManager | None = None
     _client: AsyncOpenAI | None = None
     _client_lock = asyncio.Lock()
+    _request_loop: asyncio.AbstractEventLoop | None = None
     _model = ""
     _system_prompt = ""
     _timeout = 120
@@ -69,7 +71,7 @@ class ChatGPTManager:
         )
         provider = str(config.get("tts_provider", "") or "").strip().lower()
         cls._tts_provider = provider or None
-        speaker = config.get("tts_speaker")
+        speaker = config.get("tts_speaker", "xiaoai")
         cls._tts_speaker = str(speaker) if speaker else None
         cls._tts_speed = float(config.get("tts_speed", 1.0))
         cls._rule_prompt = str(config.get("rule_prompt", "") or "")
@@ -77,11 +79,17 @@ class ChatGPTManager:
         cls._auth = ChatGPTAuthManager(ChatGPTAuthConfig.from_mapping(config))
 
     @classmethod
+    def get_tts_speaker_for_session_key(cls, session_key: str | None = None) -> str | None:
+        """ChatGPT uses one configured voice for its wake-scoped session."""
+        return cls._tts_speaker
+
+    @classmethod
     async def connect(cls) -> bool:
         if not cls._initialized:
             cls.initialize_from_config()
         if not cls._enabled or cls._auth is None:
             return False
+        cls._request_loop = asyncio.get_running_loop()
         cls._model = await cls._auth.require_visible_model(cls._model)
         await cls._ensure_client()
         return True
@@ -181,7 +189,20 @@ class ChatGPTManager:
     @classmethod
     async def _run_response(cls, run_id: str, text: str):
         try:
-            response = await cls._request_response(text)
+            loop = cls._request_loop
+            if loop is not None and loop is not asyncio.get_running_loop():
+                # OAuth 刷新会复用在启动事件循环创建的 HTTP 会话。
+                if not loop.is_running():
+                    raise ChatGPTResponseError("ChatGPT request loop is unavailable")
+                request = cls._request_response(text)
+                try:
+                    future = asyncio.run_coroutine_threadsafe(request, loop)
+                except RuntimeError:
+                    request.close()
+                    raise
+                response = await asyncio.wrap_future(future)
+            else:
+                response = await cls._request_response(text)
             if response:
                 cls._response_texts[run_id] = response
                 logger.ai_response(response, module="ChatGPT")
@@ -209,6 +230,7 @@ class ChatGPTManager:
 
     @classmethod
     async def _request_response(cls, text: str) -> str | None:
+        started = time.monotonic()
         history = (
             cls._history[-cls._history_max_messages :]
             if cls._history_max_messages
@@ -227,7 +249,8 @@ class ChatGPTManager:
         for attempt in range(2):
             try:
                 stream = await client.responses.create(**request)
-                response_text = await cls._consume_stream(stream)
+                response_text = await cls._consume_stream(stream, started=started)
+                logger.info(f"[Timing] ChatGPT response completed in {time.monotonic() - started:.2f}s")
                 if response_text:
                     cls._append_history(text, response_text)
                 return response_text
@@ -243,7 +266,7 @@ class ChatGPTManager:
         return None
 
     @classmethod
-    async def _consume_stream(cls, stream) -> str | None:
+    async def _consume_stream(cls, stream, *, started=None) -> str | None:
         parts: list[str] = []
         completed = False
         async for stream_event in stream:
@@ -251,6 +274,8 @@ class ChatGPTManager:
             if event_type == "response.output_text.delta":
                 delta = getattr(stream_event, "delta", "")
                 if isinstance(delta, str):
+                    if delta and not parts and started is not None:
+                        logger.info(f"[Timing] ChatGPT first text in {time.monotonic() - started:.2f}s")
                     parts.append(delta)
             elif event_type == "response.completed":
                 completed = True

@@ -13,6 +13,7 @@ from core.wakeup_session import EventManager
 from core.xiaoai_conversation import XiaoAIConversationController
 from core.utils.base import json_decode
 from core.utils.config import ConfigManager
+from core.utils.env import env_enabled
 from core.utils.logger import logger
 
 ASCII_BANNER = """
@@ -183,8 +184,9 @@ class XiaoAI:
                 cls._suppressed_dialog_ids.add(dialog_id)
             else:
                 await cls._suppress_dialog(dialog_id, "音箱端原生唤醒压制失败")
-            logger.wakeup("小爱同学", module="XiaoAI")
-            await EventManager.wakeup("小爱同学", "native_kws")
+            if env_enabled("NATIVE_KWS_ENABLE"):
+                logger.wakeup("小爱同学", module="XiaoAI")
+                await EventManager.wakeup("小爱同学", "native_kws")
             return
 
         if event_type == "instruction":
@@ -258,6 +260,9 @@ class XiaoAI:
                                 dialog_id,
                                 f"Bridge 接管原生 ASR",
                             )
+                        return
+
+                    if not env_enabled("NATIVE_KWS_ENABLE"):
                         return
                     
                     # Structured native_kws events own the native wake flow.

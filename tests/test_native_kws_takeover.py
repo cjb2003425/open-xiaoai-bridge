@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import importlib.util
 import json
+import os
 import sys
 import types
 import unittest
@@ -65,6 +66,23 @@ class NativeKwsConfigTest(unittest.TestCase):
     def test_bridge_keywords_are_disabled(self):
         self.assertEqual([], self.config.APP_CONFIG["wakeup"]["keywords"])
 
+    def test_server_only_mode_uses_xiaozhi_tongxue_for_chatgpt(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AUDIO_INPUT_ENABLE": "1",
+                "KWS_ENABLE": "1",
+                "NATIVE_KWS_ENABLE": "0",
+                "CHATGPT_ENABLE": "1",
+            },
+        ):
+            config = load_config_module()
+            route = asyncio.run(
+                config.before_wakeup(mock.AsyncMock(), "小智同学", "kws", object())
+            )
+        self.assertEqual(["小智同学"], config.APP_CONFIG["wakeup"]["keywords"])
+        self.assertEqual("chatgpt", route)
+
     def test_native_wake_routes_to_chatgpt_without_playing_ack(self):
         speaker = mock.AsyncMock()
         route = asyncio.run(
@@ -118,6 +136,18 @@ class NativeKwsEventTest(unittest.TestCase):
         suppress.assert_awaited_once_with(
             "dialog-native-1", "音箱端原生唤醒压制失败"
         )
+
+    def test_server_only_mode_suppresses_native_dialog_without_dispatch(self):
+        manager = types.SimpleNamespace(wakeup=mock.AsyncMock())
+        suppress = mock.AsyncMock()
+        with (
+            mock.patch.dict(os.environ, {"KWS_ENABLE": "1", "NATIVE_KWS_ENABLE": "0"}),
+            mock.patch.object(self.module, "EventManager", manager),
+            mock.patch.object(self.module.XiaoAI, "_suppress_dialog", suppress),
+        ):
+            asyncio.run(self.module.XiaoAI.on_event(self.event(local_suppressed=False)))
+        suppress.assert_awaited_once()
+        manager.wakeup.assert_not_awaited()
 
     def test_invalid_payload_is_ignored(self):
         manager = types.SimpleNamespace(wakeup=mock.AsyncMock())

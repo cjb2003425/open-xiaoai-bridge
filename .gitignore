@@ -39,6 +39,7 @@ core/models/
 # ChatGPT SIWC credentials and quarantined backups
 data/chatgpt-siwc.json*
 data/countdown.json*
+data/alarms.json*
 
 tests/*.wav
 local_test/

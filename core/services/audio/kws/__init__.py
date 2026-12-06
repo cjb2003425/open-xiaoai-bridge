@@ -9,6 +9,7 @@ from core.services.audio.stream import MyAudio
 from core.services.audio.vad.silero import Silero
 from core.services.protocols.typing import AudioConfig, DeviceState
 from core.utils.config import ConfigManager
+from core.utils.env import server_kws_only
 from core.utils.logger import logger
 from core.wakeup_session import EventManager
 
@@ -47,6 +48,7 @@ class _KWS:
         self.apply_runtime_config()
 
     def start(self):
+        SherpaOnnx.start()
         self.audio = MyAudio.create()
         self.stream = self.audio.open(
             format=AudioConfig.FORMAT,
@@ -78,8 +80,7 @@ class _KWS:
         self.paused = False
 
     def _detection_loop(self):
-        SherpaOnnx.start()
-        self.stream.start_stream()
+        detect_continuously = server_kws_only()
         while True:
             # 读取缓冲区音频数据
             frames = self.stream.read(self.frame_size)
@@ -98,6 +99,13 @@ class _KWS:
                 )
             ):
                 time.sleep(0.01)
+                continue
+
+            if detect_continuously:
+                result = SherpaOnnx.kws(frames)
+                if result:
+                    logger.wakeup(result, module="KWS")
+                    self.on_message(result)
                 continue
 
             # 先进行 VAD 检测
@@ -143,8 +151,9 @@ class _KWS:
     def on_message(self, text: str):
         loop = get_app().loop if get_app() else get_xiaoai().async_loop
         logger.debug(f"[KWS] Dispatch wakeup event: {text}")
+        detected_at = time.monotonic() if server_kws_only() else None
         future = asyncio.run_coroutine_threadsafe(
-            EventManager.wakeup(text, "kws"),
+            EventManager.wakeup(text, "kws", detected_at=detected_at),
             loop,
         )
 

@@ -1,7 +1,9 @@
 import asyncio
+from datetime import datetime
+from unittest.mock import AsyncMock
 import json
 
-from core.services.countdown import CountdownService, parse_countdown_command
+from core.services.countdown import AlarmTime, CountdownService, parse_countdown_command
 
 
 def test_parse_explicit_commands():
@@ -88,6 +90,56 @@ def test_running_timer_uses_monotonic_clock_for_remaining_time(tmp_path):
         wall[0] += 3600
         monotonic[0] += 2
         assert "8秒" in await timer.handle("倒计时还剩多久")
+        await timer.close()
+    asyncio.run(run())
+
+
+def test_clock_reminder_uses_next_occurrence_and_restores_it(tmp_path):
+    async def run():
+        path = tmp_path / "countdown.json"
+        now = datetime.fromisoformat("2026-11-29T21:44:05.451+08:00").timestamp()
+        tomorrow = datetime.fromisoformat("2026-11-30T10:00:00+08:00").timestamp()
+        timer = CountdownService(path, now=lambda: now)
+        assert await timer.execute("reminder.set", clock=AlarmTime(10, 0), subject="喝水") == "已设置提醒，明天10点整提醒你喝水。"
+        assert json.loads(path.read_text())["deadline"] == tomorrow
+        previous = timer.timer_id
+        assert "已经过了" in await timer.execute("reminder.set", clock=AlarmTime(10, 0, 0), subject="喝水")
+        assert timer.timer_id == previous
+        await timer.close()
+
+        restored = CountdownService(path, now=lambda: now)
+        await restored.start()
+        assert await restored.execute("query") == "提醒设在明天10点整，提醒你喝水。"
+        assert await restored.execute("cancel") == "已取消提醒。"
+        assert json.loads(path.read_text())["deadline"] is None
+        await restored.close()
+    asyncio.run(run())
+
+
+def test_clock_reminder_and_countdown_share_one_slot(tmp_path):
+    async def run():
+        now = datetime.fromisoformat("2026-11-29T09:55:00+08:00").timestamp()
+        timer = CountdownService(tmp_path / "countdown.json", now=lambda: now)
+        await timer.execute("start", 120)
+        assert await timer.execute("reminder.set", clock=AlarmTime(10, 0), subject="喝水") == (
+            "已替换之前的倒计时，已设置提醒，今天10点整提醒你喝水。"
+        )
+        assert timer.deadline == now + 300
+        assert "已替换之前的提醒" in await timer.execute("start", 60)
+        await timer.close()
+    asyncio.run(run())
+
+
+def test_legacy_clock_reminder_preserves_its_subject(tmp_path):
+    async def run():
+        path = tmp_path / "countdown.json"
+        path.write_text(json.dumps({"id": "alarm", "deadline": 100, "subject": "喝水", "alarm": True}))
+        announce = AsyncMock(return_value=True)
+        timer = CountdownService(path, now=lambda: 100, announce=announce)
+        await timer.start()
+        await asyncio.wait_for(timer._task, timeout=0.5)
+        announce.assert_awaited_once_with("喝水")
+        assert json.loads(path.read_text())["deadline"] is None
         await timer.close()
     asyncio.run(run())
 

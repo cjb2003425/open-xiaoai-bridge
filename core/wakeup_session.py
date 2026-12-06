@@ -8,6 +8,7 @@ from core.ref import (
 )
 from core.services.protocols.typing import AbortReason
 from core.utils.config import ConfigManager
+from core.utils.env import server_kws_only
 from core.utils.logger import logger
 
 
@@ -33,6 +34,12 @@ class WakeupSessionManager:
             return app.loop
         from core.xiaoai import XiaoAI
         return XiaoAI.async_loop
+
+    def active_conversation_loop(self):
+        for task in (self._chatgpt_task, self._openai_task, self._openclaw_task, self._qwenpaw_task):
+            if task is not None and not task.done():
+                return task.get_loop()
+        return None
 
     async def _stop_device_playback(self):
         """Stop all audio playback on the device and restart recording.
@@ -136,7 +143,7 @@ class WakeupSessionManager:
                 )
         return False
 
-    async def wakeup(self, text, source):
+    async def wakeup(self, text, source, *, detected_at: float | None = None):
         before_wakeup = self.config.get_app_config("wakeup.before_wakeup")
         kws = get_kws()
         logger.debug(f"[Wakeup] Received wakeup request from {source}: {text}")
@@ -181,9 +188,14 @@ class WakeupSessionManager:
                 initial_notify=source != "native_kws"
             )
         elif should_wakeup == "chatgpt":
-            await self._start_chatgpt_conversation(
-                initial_notify=source != "native_kws"
-            )
+            if source == "kws" and server_kws_only():
+                await self._start_chatgpt_conversation(
+                    initial_notify=False, wake_keyword=text, detected_at=detected_at
+                )
+            else:
+                await self._start_chatgpt_conversation(
+                    initial_notify=source != "native_kws"
+                )
         elif should_wakeup == "qwenpaw":
             await self._start_qwenpaw_conversation()
         elif should_wakeup == "xiaozhi":
@@ -276,18 +288,25 @@ class WakeupSessionManager:
                 if kws:
                     kws.resume()
 
-    async def _start_chatgpt_conversation(self, initial_notify: bool = True):
+    async def _start_chatgpt_conversation(
+        self,
+        initial_notify: bool = True,
+        wake_keyword: str | None = None,
+        detected_at: float | None = None,
+    ):
         """Start a fresh, wake-scoped ChatGPT conversation."""
         from core.chatgpt import ChatGPTManager
         from core.chatgpt_conversation import ChatGPTConversationController
 
-        kws = get_kws()
+        kws = None if server_kws_only() else get_kws()
         if kws:
             kws.pause()
         controller = None
         try:
             ChatGPTManager.reset_session()
             controller = ChatGPTConversationController(initial_notify=initial_notify)
+            controller.wake_keyword = wake_keyword
+            controller.wake_detected_at = detected_at
             self._chatgpt_controller = controller
             self._chatgpt_task = asyncio.create_task(controller.start())
             await self._chatgpt_task

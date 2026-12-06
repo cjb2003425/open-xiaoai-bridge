@@ -101,6 +101,7 @@ class MainApp:
         # Event loop and threads
         self.loop = asyncio.new_event_loop()
         self.loop_thread = None
+        self._weather_prefetch = None
         self.config_watch_thread = None
         self.shutdown_requested = False
         self.running = False
@@ -122,11 +123,13 @@ class MainApp:
         self.api_server = None
         self._enable_api_server = False
 
+        from core.services.alarms import AlarmService
         from core.services.countdown import CountdownService
+        data_dir = Path(__file__).resolve().parent.parent / "data"
         self.countdown = CountdownService(
-            Path(__file__).resolve().parent.parent / "data" / "countdown.json",
-            announce=self._announce_countdown,
+            data_dir / "countdown.json", announce=self._announce_countdown,
         )
+        self.alarms = AlarmService(data_dir / "alarms.json", announce=self._announce_countdown)
 
         set_app(self)
 
@@ -192,7 +195,10 @@ class MainApp:
         self.loop_thread.daemon = True
         self.loop_thread.start()
 
-        asyncio.run_coroutine_threadsafe(self.countdown.start(), self.loop)
+        asyncio.run_coroutine_threadsafe(self._restore_reminder_services(), self.loop)
+        from core.services.weather import run_weather_prefetch
+
+        self._weather_prefetch = asyncio.run_coroutine_threadsafe(run_weather_prefetch(), self.loop)
 
         self._start_config_watcher()
 
@@ -340,7 +346,32 @@ class MainApp:
         await self.xiaozhi.connect()
         self.xiaozhi.init_audio()
 
-    async def _announce_countdown(self, subject=None):
+    async def _restore_reminder_services(self):
+        try:
+            await self.alarms.start(self.countdown.state_file)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            logger.error(f"无法加载闹铃：{type(exc).__name__}", module="Alarm")
+        await self.countdown.start()
+
+    async def _close_reminder_services(self):
+        await asyncio.gather(self.countdown.close(), self.alarms.close())
+
+    async def _announce_countdown(self, subject=None, *, alarm=False):
+        from core.wakeup_session import EventManager
+
+        loop = EventManager.active_conversation_loop() or XiaoAI.async_loop
+        if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+            request = MainApp._play_reminder_announcement(subject, alarm=alarm)
+            try:
+                future = asyncio.run_coroutine_threadsafe(request, loop)
+            except RuntimeError:
+                request.close()
+                raise
+            return await asyncio.wrap_future(future)
+        return await MainApp._play_reminder_announcement(subject, alarm=alarm)
+
+    @staticmethod
+    async def _play_reminder_announcement(subject=None, *, alarm=False):
         """Interrupt the active session and deliver an elapsed countdown."""
         from core.ref import get_speaker
         from core.wakeup_session import EventManager
@@ -361,7 +392,10 @@ class MainApp:
                 logger.warning(f"[Countdown] Could not prepare playback: {type(exc).__name__}")
                 return False
             try:
-                text = f"时间到了，提醒你{subject}。" if subject else "倒计时结束，时间到了。"
+                if subject:
+                    text = f"时间到了，提醒你{subject}。"
+                else:
+                    text = "闹铃时间到了。" if alarm else "倒计时结束，时间到了。"
                 accepted = await asyncio.wait_for(speaker.play(text=text, blocking=True), timeout=15)
                 if not accepted:
                     logger.warning("[Countdown] Reminder request result was not confirmed; not replaying")
@@ -435,8 +469,10 @@ class MainApp:
         self.running = False
 
         if self.loop and self.loop.is_running():
+            if self._weather_prefetch is not None:
+                self._weather_prefetch.cancel()
             try:
-                asyncio.run_coroutine_threadsafe(self.countdown.close(), self.loop).result(timeout=2)
+                asyncio.run_coroutine_threadsafe(self._close_reminder_services(), self.loop).result(timeout=2)
             except Exception as exc:
                 logger.warning(f"[Countdown] Shutdown cleanup failed: {type(exc).__name__}")
 

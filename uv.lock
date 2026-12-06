@@ -609,6 +609,12 @@ wheels = [
 ]
 
 [[package]]
+name = "lunar-python"
+version = "1.4.9"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/90/35031dd219c3e3a1d8ca4e158c03eda31a89ccef024e884066ffb9b27856/lunar_python-1.4.9.tar.gz", hash = "sha256:9ef9944345f0f6f20aa9ab5a5a57fd26aa04d63290c6a928ee53af020f94a4c0", size = 108552, upload-time = "2026-11-05T12:11:21.916Z" }
+
+[[package]]
 name = "maturin"
 version = "1.12.6"
 source = { registry = "https://pypi.org/simple" }
@@ -833,6 +839,7 @@ dependencies = [
     { name = "aiohttp" },
     { name = "asyncio" },
     { name = "cryptography" },
+    { name = "lunar-python" },
     { name = "maturin" },
     { name = "numpy" },
     { name = "onnxruntime" },
@@ -854,6 +861,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.9.0" },
     { name = "asyncio", specifier = ">=3.4.3" },
     { name = "cryptography", specifier = ">=46.0.5" },
+    { name = "lunar-python", specifier = "==1.4.9" },
     { name = "maturin", specifier = ">=1.8.3" },
     { name = "numpy", specifier = ">=2.2.3" },
     { name = "onnxruntime", specifier = "==1.23.2" },
